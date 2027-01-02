@@ -19,7 +19,7 @@ import struct
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import serial
 from serial.tools import list_ports
@@ -41,43 +41,188 @@ DIAL_LEVELS = [("CMAX", "#f85149"), ("BVOL", "#f778ba"), ("CHAR", "#3fb950"),
                ("BMIN", "#a78bfa"), ("CLOW", "#9aa4b2"), ("CMIN", "#f85149")]
 LEVEL_NAMES = {"CMAX": "Cell Over Voltage", "BVOL": "Balance End", "CHAR": "End of Charge",
                "BMIN": "Balance Min", "CLOW": "Cell Low", "CMIN": "Cell Minimum"}
-SETTING_KEYS = ["CMAX", "BVOL", "CHAR", "BMIN", "CLOW", "CMIN", "TMAX", "CAPA", "MODE"]
+SETTING_KEYS = ["CMAX", "BVOL", "CHAR", "BMIN", "CLOW", "CMIN", "TMAX", "CAPA", "MODE", "SOCH"]
 # Used until the real values are read from the BMS (the values your unit reported)
 DEFAULT_LIMITS = {"CMAX": 3.65, "BVOL": 3.70, "CHAR": 3.50, "BMIN": 3.30,
                   "CLOW": 2.90, "CMIN": 2.50, "TMAX": 55.0}
 
 # Editable settings (from the manual's RS-485 table): (key, name, (min, max), decimals written)
+CHEM_NAMES = {1: "Li-Po (Kokam high power)", 2: "Li-Po (Kokam high capacity)", 3: "LiFePO4",
+              4: "A123", 5: "Li-ion NMC/LiMn2O4", 6: "LTO", 7: "Li-ideal"}   # manual, Table 10
+MODE_CHOICES = [(1, "1 - under + over voltage"), (2, "2 - under-voltage only")]
+CHEM_CHOICES = [(v, f"{v} - {n}") for v, n in CHEM_NAMES.items()]
+CANS_CHOICES = [
+    (0, "100k, 11-bit"), (1, "125k, 11-bit"), (2, "250k, 11-bit"),
+    (3, "500k, 11-bit (default)"), (4, "1M, 11-bit"),
+    (128, "100k, 29-bit"), (129, "125k, 29-bit"), (130, "250k, 29-bit"),
+    (131, "500k, 29-bit"), (132, "1M, 29-bit"),
+]
+# (key, label, (lo, hi), decimals, choices). choices=None means a free-text numeric field;
+# otherwise it's a [(value, shown label), ...] list and the field is a locked dropdown.
 EDIT_SECTIONS = [
     ("Voltage setpoints", [
-        ("CMAX", "Cell Over Voltage (trip)", (2.0, 4.30), 3),
-        ("CHAR", "End of Charge", (2.0, 4.30), 3),
-        ("CLOW", "Cell Low (discharge taper)", (1.8, 4.20), 3),
-        ("CMIN", "Cell Minimum (under-voltage trip)", (1.8, 4.00), 3),
-    ], "Volts per cell. Order must stay Cell Minimum < Cell Low < End of Charge < Cell Over Voltage."),
+        ("CMAX", "Cell Over Voltage (trip)", (2.0, 4.30), 3, None),
+        ("MAXH", "Cell Over Voltage hysteresis", (0.005, 2.0), 3, None),
+        ("CHAR", "End of Charge", (2.0, 4.30), 3, None),
+        ("CHIS", "End of Charge hysteresis", (0.005, 2.0), 3, None),
+        ("CFVC", "Maximum cell float voltage coefficient", (0.0, 1.0), 3, None),
+        ("CLOW", "Cell Low (discharge taper)", (1.8, 4.20), 3, None),
+        ("CMIN", "Cell Minimum (under-voltage trip)", (1.8, 4.00), 3, None),
+        ("MINH", "Cell Minimum hysteresis", (0.005, 2.0), 3, None),
+    ], "Volts per cell unless noted. Order must stay Cell Minimum < Cell Low < End of Charge < Cell Over Voltage. "
+       "Each hysteresis is the gap the BMS waits for before clearing the matching trip, so it doesn't flicker on and off."),
+    ("Temperature", [
+        ("TMAX", "Cell over temperature switch-off (\u00b0C)", (-20.0, 65.0), 1, None),
+        ("TMIN", "Under-temperature charging disable (\u00b0C)", (-30.0, 65.0), 1, None),
+    ], "The BMS unit's own over-temperature limit (TBAL, BMTH) is on the Balancing tab, since balancing heat is what "
+       "usually drives it up."),
     ("Balancing", [
-        ("BMIN", "Balance Min (start, volts per cell)", (2.5, 4.30), 3),
-        ("BVOL", "Balance End (volts per cell)", (2.5, 4.30), 3),
-        ("UBDI", "End-of-charge cell difference allowed (V)", (0.001, 0.025), 3),
-        ("RAZL", "Cells max difference, alarm 3 (V)", (0.005, 1.0), 3),
-        ("TBAL", "BMS over-temperature switch-off (\u00b0C)", (-20.0, 65.0), 1),
-        ("BMTH", "BMS over-temperature hysteresis (\u00b0C)", (1.0, 30.0), 1),
+        ("BMIN", "Balance Min (start, volts per cell)", (2.5, 4.30), 3, None),
+        ("BVOL", "Balance End (volts per cell)", (2.5, 4.30), 3, None),
+        ("UBDI", "End-of-charge cell difference allowed (V)", (0.001, 0.025), 3, None),
+        ("RAZL", "Cells max difference, alarm 3 (V)", (0.005, 1.0), 3, None),
+        ("TBAL", "BMS over-temperature switch-off (\u00b0C)", (-20.0, 65.0), 1, None),
+        ("BMTH", "BMS over-temperature hysteresis (\u00b0C)", (1.0, 30.0), 1, None),
     ], "Balancing starts when the highest cell is above Balance Min while charging (more than 0.2 A) and always "
        "runs for any cell above Balance End. The BMS unit's own temperature limit protects it from balancing heat."),
+    ("Battery pack", [
+        ("CAPA", "Battery pack capacity (Ah)", (1.0, 3000.0), 1, None),
+        ("CHEM", "Chemistry", (1, 7), 0, CHEM_CHOICES),
+        ("SOCH", "SOC end-of-charge hysteresis", (0.005, 0.99), 3, None),
+    ], "Capacity and chemistry drive the BMS's own SOC/SOH calculation - these should match your actual pack."),
+    ("Victron / Wakespeed", [
+        ("MODE", "MAIN relay task", (1, 2), 0, MODE_CHOICES),
+        ("CHAC", "Charge coefficient (x Capacity = max charge current)", (0.01, 5.0), 3, None),
+        ("DCHC", "Discharge coefficient (x Capacity = max discharge current)", (0.01, 5.0), 3, None),
+        ("STRN", "Number of inverter/charger devices on the bus", (1, 6), 0, None),
+        ("MAXC", "Maximum charge current per device (A)", (5.0, 420.0), 1, None),
+        ("MAXD", "Maximum discharge current per device (A)", (5.0, 420.0), 1, None),
+        ("CANS", "CAN bit-rate / ID length", (0, 132), 0, CANS_CHOICES),
+    ], "CANS changes the live CAN bus speed to your Victron GX device or Wakespeed regulator - they must be set to "
+       "match, or communication with them stops (this program's own RS-485 link is a separate bus and is not "
+       "affected by it). The manual's GX-settings text calls this command 'CANF'; its own instruction table and the "
+       "SW 2.94 changelog name it CANS, which is what this program sends - CANS is believed to be the current name."),
     ("Calibration", [
-        ("CAL1", "Cell 1 voltage offset (V)", (-0.030, 0.030), 4),
-        ("CAL2", "Cell 2 voltage offset (V)", (-0.030, 0.030), 4),
-        ("CAL3", "Cell 3 voltage offset (V)", (-0.030, 0.030), 4),
-        ("CAL4", "Cell 4 voltage offset (V)", (-0.030, 0.030), 4),
-        ("IOJA", "Shunt coefficient (A per bit)", (0.0005, 0.5), 5),
-        ("IOFF", "Current zero offset (A)", (-2.0, 2.0), 3),
+        ("CAL1", "Cell 1 voltage offset (V)", (-0.030, 0.030), 4, None),
+        ("CAL2", "Cell 2 voltage offset (V)", (-0.030, 0.030), 4, None),
+        ("CAL3", "Cell 3 voltage offset (V)", (-0.030, 0.030), 4, None),
+        ("CAL4", "Cell 4 voltage offset (V)", (-0.030, 0.030), 4, None),
+        ("IOJA", "Shunt coefficient (A per bit)", (0.0005, 0.5), 5, None),
+        ("IOFF", "Current zero offset (A)", (-2.0, 2.0), 3, None),
     ], "Suggest = current offset + (meter reading - displayed cell voltage). Assumes the offset is added to the "
        "reading; if the error gets worse after applying, use the opposite sign."),
 ]
-EDIT_ROWS = {k: (n, rng, dec) for _, rows, _ in EDIT_SECTIONS for k, n, rng, dec in rows}
+EDIT_ROWS = {k: (n, rng, dec, ch) for _, rows, _ in EDIT_SECTIONS for k, n, rng, dec, ch in rows}
 ALL_KEYS = list(dict.fromkeys(SETTING_KEYS + list(EDIT_ROWS)))
 INFO_KEYS = ["SERI", "HWVR", "SWVR", "CHEM"]       # unit information shown on the dial panel
-CHEM_NAMES = {1: "Li-Po (Kokam high power)", 2: "Li-Po (Kokam high capacity)", 3: "LiFePO4",
-              4: "A123", 5: "Li-ion NMC/LiMn2O4", 6: "LTO", 7: "Li-ideal"}   # manual, Table 10
+
+# Every parameter "Save configuration" reads from the BMS, grouped and labelled as in the manual's Table 6.
+# (key, label, unit, decimals). Diagnostic counters and RSBR/CANS are included for the record but are not
+# editable anywhere in this program (RSBR/CANS change the comms link itself, so they are read-only here).
+SAVE_MANIFEST = [
+    ("VOLTAGE SETTINGS", [
+        ("CMAX", "Cell over-voltage switch-off", "V", 3),
+        ("MAXH", "Over-voltage switch-off hysteresis per cell", "V", 3),
+        ("CMIN", "Cell-under voltage protection switch-off", "V", 3),
+        ("MINH", "Under-voltage switch-off hysteresis per cell", "V", 3),
+        ("CHAR", "Cell end of charging voltage", "V", 3),
+        ("CHIS", "End of charging voltage hysteresis per cell", "V", 3),
+        ("UBDI", "End of charging allowed cell voltage difference", "V", 3),
+        ("CFVC", "Maximum cell float voltage coefficient", "", 3),
+        ("RAZL", "Cells max difference", "V", 3),
+        ("BMIN", "Balancing start voltage", "V", 3),
+        ("BVOL", "Balance end voltage", "V", 3),
+    ]),
+    ("TEMPERATURE SETTINGS", [
+        ("TMAX", "Cell over temperature switch-off", "\u00b0C", 1),
+        ("TMIN", "Under-temperature charging disable", "\u00b0C", 1),
+        ("TBAL", "BMS over-temperature switch-off", "\u00b0C", 1),
+        ("BMTH", "BMS over-temperature switch-off hysteresis", "\u00b0C", 1),
+    ]),
+    ("CURRENT SETTINGS", [
+        ("IOFF", "Current measurement zero offset", "A", 3),
+        ("IOJA", "Voltage to current coefficient", "", 5),
+    ]),
+    ("BATTERY PACK SETTINGS", [
+        ("CAPA", "Battery pack capacity", "Ah", 1),
+        ("CHEM", "Li-ion chemistry (number)", "", 0),
+        ("CYCL", "Number of full battery pack cycles made", "", 0),
+    ]),
+    ("SOC SETTINGS", [
+        ("SOCH", "SOC end of charge hysteresis", "", 3),
+    ]),
+    ("VICTRON / WAKESPEED COMMUNICATION SETTINGS", [
+        ("CHAC", "Charge coefficient", "1/h", 3),
+        ("DCHC", "Discharge coefficient", "1/h", 3),
+        ("STRN", "Number of inverter/charger devices on the bus", "", 0),
+        ("MAXC", "Maximum charge current per inverter device", "A", 1),
+        ("MAXD", "Maximum discharge current per inverter device", "A", 1),
+        ("CLOW", "Cell under-voltage discharge protection", "V", 3),
+        ("CANS", "CAN communication bit-rate code (read-only here)", "", 0),
+    ]),
+    ("ABMS SETTINGS", [
+        ("MODE", "MAIN relay task (1 = under+over voltage, 2 = under-voltage only)", "", 0),
+        ("CAL1", "Cell 1 calibration offset", "V", 4),
+        ("CAL2", "Cell 2 calibration offset", "V", 4),
+        ("CAL3", "Cell 3 calibration offset", "V", 4),
+        ("CAL4", "Cell 4 calibration offset", "V", 4),
+        ("RSBR", "RS-485 baud-rate selector, 1=56k 2=115k2 (read-only here)", "", 0),
+    ]),
+    ("DIAGNOSTIC COUNTERS (not configuration - kept for reference)", [
+        ("VMAX", "Number of times a cell exceeded Cell Over Voltage", "", 0),
+        ("VMIN", "Number of times a cell exceeded Cell Minimum", "", 0),
+    ]),
+]
+SAVE_KEYS = [k for _, rows in SAVE_MANIFEST for k, *_ in rows]
+ERRL_ENTRIES = 11     # the manual: "FIFO register of the last 11 errors"
+
+
+def read_full_config(ser, addr, progress=None):
+    """Reads every parameter in SAVE_MANIFEST, plus identification and the error log.
+    progress(i, total), if given, is called after each read so the caller can show progress.
+    Entirely read-only ('?' queries) - nothing is written to the BMS."""
+    total = len(SAVE_KEYS) + 4 + ERRL_ENTRIES
+    i = 0
+
+    def tick():
+        nonlocal i
+        i += 1
+        if progress:
+            progress(i, total)
+
+    ident = {}
+    for key in ("IDN", "SERI", "HWVR", "SWVR"):
+        t = read_text(ser, addr, "*IDN" if key == "IDN" else key)
+        if t:
+            ident[key] = t
+        tick()
+    values = {}
+    for key in SAVE_KEYS:
+        values[key] = read_setting(ser, addr, key)
+        tick()
+    errlog = []
+    for _ in range(ERRL_ENTRIES):
+        t = read_text(ser, addr, "ERRL")
+        errlog.append(t)
+        tick()
+    return {"ident": ident, "values": values, "errlog": errlog}
+
+
+def parse_errl_entry(text):
+    """'xx,zz; hh:mm;dd.mm.yyyy' -> readable line, or the raw text if it doesn't parse."""
+    if not text:
+        return "(no reply)"
+    try:
+        nums, rest = text.split(";", 1)
+        num_s, item_s = nums.split(",")
+        num, item = int(num_s), int(item_s)
+        when = rest.strip().replace(";", " ")
+        if num == 0:
+            return f"no error (raw: {text})"
+        return f"error {num}: {ERRORS.get(num, 'unknown')}, item {item}, logged {when}"
+    except (ValueError, IndexError):
+        return f"(unparsed: {text})"
+
 
 ERRORS = {
     1: "Cell over-voltage", 2: "Cell under-voltage", 3: "Cell imbalance too large",
@@ -336,6 +481,10 @@ def worker(port, baud, addr, out, stop, cmds):
                     elif cmd[0] == "read":
                         out.put(("settings", read_many(ser, addr, ALL_KEYS)))
                         out.put(("info", read_info(ser, addr)))
+                    elif cmd[0] == "save":
+                        result = read_full_config(
+                            ser, addr, progress=lambda i, total: out.put(("save_progress", (i, total))))
+                        out.put(("save_result", result))
                 if cycle % SETTINGS_REFRESH == 0:
                     out.put(("settings", read_many(ser, addr, ALL_KEYS if cycle == 0 else SETTING_KEYS)))
                     if cycle == 0:
@@ -397,7 +546,7 @@ OUTPUT_RULES = {
 }
 
 
-def infer_outputs(err_num, mode, full):
+def infer_outputs(err_num, mode, full, soc_pct=None, soch=0.05):
     """Returns [(name, state_text, colour, reason)] for CHARGE Relay (BMS MAIN relay), DISCHARGE Relay (Relay 1), CHARGE Opto, DISCHARGE Opto (Opto 2).
     err_num: 0 = no error. mode: BMS MODE setting (2 = MAIN relay protects against under-voltage only).
     full: True once the pack has reached end of charge (charge optocoupler turns off then)."""
@@ -415,7 +564,8 @@ def infer_outputs(err_num, mode, full):
     if not charge:
         items.append(("CHARGE Opto", "OPEN", BAD, "charging disabled - " + why))
     elif full:
-        items.append(("CHARGE Opto", "OPEN", WARN, "end of charge reached"))
+        soc_note = f" (SOC {soc_pct:.1f} %, resets below {(1 - soch) * 100:.1f} %)" if soc_pct is not None else ""
+        items.append(("CHARGE Opto", "OPEN", WARN, "end of charge reached" + soc_note))
     else:
         items.append(("CHARGE Opto", "CLOSED", GOOD, "charging allowed"))
     items.append(("DISCHARGE Opto", "CLOSED" if enabled else "OPEN", GOOD if enabled else BAD, why))
@@ -479,10 +629,12 @@ class App(tk.Tk):
         self.settings = {}                  # every setting read from the BMS (for the Settings window)
         self.info = {}                      # serial / hardware / software / chemistry
         self.err_num = None                 # active error number (0 = none), None until first reading
+        self.err_age = None                  # time.time() of the last successful ERRO? reply
         self.full = False                   # pack has reached end of charge (charge optocoupler off)
         self.rint = []                      # internal resistance per cell (ohms)
         self.cmds = queue.Queue()           # commands for the worker thread (writes / reloads)
         self.dlg = None
+        self.saving = False
         self.write_fmt = "dec"              # number format the BMS accepts for writes (found by the write test)
         self.balancing = None               # cell number being balanced (1-based) or None
         self.blink_on = True
@@ -514,6 +666,8 @@ class App(tk.Tk):
         self.btn = ttk.Button(bar, text="Connect", command=self.toggle)
         self.btn.pack(side="left")
         ttk.Button(bar, text="Settings...", command=self.open_settings).pack(side="left", padx=(8, 0))
+        self.b_save = ttk.Button(bar, text="Save configuration...", command=self.save_config)
+        self.b_save.pack(side="left", padx=(8, 0))
         self.status = tk.Label(bar, text="Not connected", bg=BG, fg=DIM, font=("Segoe UI", 9), anchor="e")
         self.status.pack(side="right", fill="x", expand=True)
 
@@ -582,6 +736,36 @@ class App(tk.Tk):
             return
         self.dlg = SettingsDialog(self)
 
+    def save_config(self):
+        if not (self.thread and self.thread.is_alive()):
+            self.set_status("Connect to the BMS first, then Save configuration", WARN)
+            return
+        if self.saving:
+            return
+        self.saving = True
+        self.b_save.config(state="disabled")
+        self.set_status("Saving configuration...", DIM)
+        self.cmds.put(("save",))
+
+    def finish_save(self, result):
+        self.saving = False
+        self.b_save.config(state="normal")
+        text = build_config_report(self, result)
+        serial_no = result["ident"].get("SERI", "unknown")
+        default_name = f"REC_BMS_config_{serial_no}_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Save BMS configuration", initialfile=default_name,
+            defaultextension=".txt", filetypes=[("Text file", "*.txt"), ("All files", "*.*")])
+        if not path:
+            self.set_status("Save configuration cancelled", DIM)
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            self.set_status(f"Configuration saved to {path}", GOOD)
+        except OSError as e:
+            self.set_status(f"Could not save file: {e}", BAD)
+
     def on_close(self):
         self.stop.set()
         self.destroy()
@@ -608,6 +792,11 @@ class App(tk.Tk):
                     self.draw_gauge()
                 elif kind == "write_fmt":
                     self.write_fmt = payload
+                elif kind == "save_progress":
+                    i, total = payload
+                    self.set_status(f"Saving configuration... ({i}/{total})", DIM)
+                elif kind == "save_result":
+                    self.finish_save(payload)
                 elif kind == "write_result":
                     tag, results = payload
                     for key, val, status, detail in results:
@@ -656,14 +845,16 @@ class App(tk.Tk):
                 self.balancing = None
                 self.bal.config(text=("Balancing: unrecognised reply " + raw) if raw else "Balancing: no reply", fg=DIM)
         soc = v.get("soc")
-        if soc is not None:                          # end-of-charge latch with hysteresis (SOC end-of-charge hysteresis ~5 %)
+        if soc is not None:                          # end-of-charge latch: BMS's own SOCH (SOC end-of-charge hysteresis)
+            soch = self.settings.get("SOCH", 0.05)    # manual's default is 0.05 (5 %); read from the BMS once connected
             if soc >= 0.995:
                 self.full = True
-            elif soc <= 0.95:
+            elif soc <= 1.0 - soch:
                 self.full = False
         if "err" in d:
             flag, unit, num, item = d["err"]
             self.err_num = 0 if flag == 0 else num
+            self.err_age = time.time()
             if flag == 0:
                 self.err.config(text="No BMS errors", fg=GOOD)
             else:
@@ -686,14 +877,20 @@ class App(tk.Tk):
         w = c.winfo_width()
         if w < 500:
             return
+        stale = self.err_age is not None and time.time() - self.err_age > 3 * POLL_SECONDS
         c.create_text(12, 17, anchor="w", fill=DIM, font=("Segoe UI", 8, "bold"), text="OUTPUTS")
-        c.create_text(12, 34, anchor="w", fill=DIM, font=("Segoe UI", 8), text="inferred, not measured")
+        c.create_text(12, 34, anchor="w",
+                      fill=BAD if stale else DIM, font=("Segoe UI", 8),
+                      text=("STALE - BMS not answering ERRO?" if stale else "inferred, not measured"))
         if self.err_num is None:
             return
         mode = int(round(self.settings.get("MODE", 1)))
         x0 = 150
         colw = (w - x0 - 8) / 4
-        for i, (name, state, color, reason) in enumerate(infer_outputs(self.err_num, mode, self.full)):
+        soch = self.settings.get("SOCH", 0.05)
+        soc_pct = self.vals.get("soc", None)
+        soc_pct = soc_pct * 100 if soc_pct is not None else None
+        for i, (name, state, color, reason) in enumerate(infer_outputs(self.err_num, mode, self.full, soc_pct, soch)):
             x = x0 + i * colw
             c.create_oval(x, 10, x + 13, 23, fill=color, outline="")
             c.create_text(x + 20, 17, anchor="w", fill=TEXT, font=("Segoe UI", 9, "bold"), text=f"{name}  {state}")
@@ -904,6 +1101,79 @@ class App(tk.Tk):
                           text=f"{LEVEL_NAMES[k]}  {lim[k] * n:.2f} V")
 
 
+def build_config_report(app, result):
+    """Formats a read_full_config() result, plus the app's own live readings (no extra BMS queries
+    needed for those - they are already on screen), into one human-readable text report."""
+    ident, values, errlog = result["ident"], result["values"], result["errlog"]
+    lines = []
+    lines.append("REC Active BMS configuration snapshot")
+    lines.append(f"Saved: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"Link: {app.port.get().strip()} at {app.baud.get().strip()} baud, BMS address {app.addr.get().strip()}")
+    lines.append("This file is a READ-ONLY snapshot - nothing was written to the BMS to produce it.")
+    lines.append("")
+    lines.append("IDENTIFICATION")
+    lines.append(f"  Identification string       {ident.get('IDN', '--')}")
+    lines.append(f"  Serial number                {ident.get('SERI', '--')}")
+    lines.append(f"  Hardware version             {ident.get('HWVR', '--')}")
+    lines.append(f"  Software version             {ident.get('SWVR', '--')}")
+    chem = values.get("CHEM")
+    if chem is not None:
+        lines.append(f"  Chemistry                    {CHEM_NAMES.get(int(round(chem)), chem)}")
+    lines.append("")
+
+    lines.append("LIVE READINGS AT TIME OF SAVE")
+    v = app.vals
+    if "pack" in v:
+        lines.append(f"  Pack voltage                 {v['pack']:.3f} V")
+    for i, cv in enumerate(app.cells):
+        extra = f"   (internal resistance {app.rint[i] * 1000:.2f} m\u03a9)" if i < len(app.rint) else ""
+        lines.append(f"  Cell {i + 1} voltage               {cv:.4f} V{extra}")
+    if "amps" in v:
+        lines.append(f"  Current                      {v['amps']:+.2f} A  (+ = into battery)")
+    if "soc" in v:
+        lines.append(f"  State of charge              {v['soc'] * 100:.1f} %")
+    if "soh" in v:
+        lines.append(f"  State of health              {v['soh'] * 100:.1f} %")
+    if "temp" in v:
+        lines.append(f"  Cell temperature              {v['temp']:.1f} \u00b0C")
+    if "bms_temp" in v:
+        lines.append(f"  BMS unit temperature          {v['bms_temp']:.1f} \u00b0C")
+    if "ah" in v:
+        lines.append(f"  Ah counter (used from full)  {v['ah']:.0f} Ah")
+    lines.append(f"  BMS error line now shown      {app.err.cget('text') or '--'}")
+    lines.append(f"  Cell being balanced           {('cell ' + str(app.balancing)) if app.balancing else 'none'}")
+    lines.append(f"  Outputs (inferred, see OUTPUTS strip for the reasons behind each):")
+    mode = int(round(values.get("MODE", app.settings.get("MODE", 1)) or 1))
+    soch = values.get("SOCH", app.settings.get("SOCH", 0.05)) or 0.05
+    soc_pct = v.get("soc", None)
+    soc_pct = soc_pct * 100 if soc_pct is not None else None
+    if app.err_num is not None:
+        for name, state, _color, reason in infer_outputs(app.err_num, mode, app.full, soc_pct, soch):
+            lines.append(f"    {name:<16s} {state:<7s} ({reason})")
+    lines.append("")
+
+    for title, rows in SAVE_MANIFEST:
+        lines.append(title)
+        for key, label, unit, dec in rows:
+            val = values.get(key)
+            if val is None:
+                text = "-- (no reply)"
+            elif dec == 0:
+                text = f"{val:.0f}" + (f" {unit}" if unit else "")
+            else:
+                text = f"{val:.{dec}f}" + (f" {unit}" if unit else "")
+            lines.append(f"  {key:<6s} {label:<58s} {text}")
+        lines.append("")
+
+    lines.append(f"ERROR LOG (FIFO, last up to {ERRL_ENTRIES} entries as returned by the BMS, oldest call first)")
+    for i, raw in enumerate(errlog):
+        lines.append(f"  entry {i + 1:2d}: {parse_errl_entry(raw)}")
+    lines.append("")
+    lines.append("Calibration offsets (CAL1-4), the shunt coefficient (IOJA) and the current zero offset (IOFF)")
+    lines.append("shift the BMS's own measured readings - keep this file if you ever need to undo a change.")
+    return "\n".join(lines) + "\n"
+
+
 INTRO = ("These values are WRITTEN to the BMS and change how it protects your battery. Each change is "
          "confirmed, written, then read back from the BMS to check it. Calibration offsets and the shunt "
          "coefficient change the measured values - compare with a meter afterwards. If the BMS refuses "
@@ -913,6 +1183,13 @@ INTRO = ("These values are WRITTEN to the BMS and change how it protects your ba
 def fmt_setting(key, v):
     if v is None:
         return "--"
+    choices = EDIT_ROWS[key][3]
+    if choices:
+        iv = int(round(v))
+        for val, label in choices:
+            if val == iv:
+                return label
+        return f"{iv} (not in the known list)"
     return f"{v:.{EDIT_ROWS[key][2]}f}"
 
 
@@ -922,8 +1199,8 @@ class SettingsDialog(tk.Toplevel):
         self.app = app
         self.title("BMS settings - writes to the BMS")
         self.configure(bg=BG)
-        self.geometry("880x760")
-        self.minsize(840, 720)
+        self.geometry("1080x860")
+        self.minsize(1040, 780)
         self.cur, self.new, self.meter = {}, {}, {}
         tk.Label(self, text=INTRO, bg=BG, fg=WARN, justify="left", wraplength=830,
                  font=("Segoe UI", 9)).pack(anchor="w", padx=16, pady=(12, 6))
@@ -939,14 +1216,21 @@ class SettingsDialog(tk.Toplevel):
                 tk.Label(grid, text=head, bg=PANEL, fg=DIM, font=("Segoe UI", 8, "bold")).grid(
                     row=0, column=ci, sticky="w", padx=8, pady=(10, 2))
             r = 1
-            for key, name, (lo, hi), dec in rows:
+            for key, name, (lo, hi), dec, choices in rows:
                 tk.Label(grid, text=f"{name}  [{key}]", bg=PANEL, fg=TEXT, font=("Segoe UI", 9)).grid(
                     row=r, column=0, sticky="w", padx=8, pady=3)
-                self.cur[key] = tk.Label(grid, text="--", bg=PANEL, fg=TEXT, font=("Segoe UI", 10, "bold"), width=10, anchor="w")
+                cur_w = max((len(label) for _, label in choices), default=10) + 1 if choices else 10
+                self.cur[key] = tk.Label(grid, text="--", bg=PANEL, fg=TEXT, font=("Segoe UI", 10, "bold"), width=cur_w, anchor="w")
                 self.cur[key].grid(row=r, column=1, sticky="w", padx=8)
-                self.new[key] = self._entry(grid)
+                if choices:
+                    self.new[key] = ttk.Combobox(grid, values=[label for _, label in choices],
+                                                 state="readonly", width=24)
+                    range_text = "from the list"
+                else:
+                    self.new[key] = self._entry(grid)
+                    range_text = f"{lo:g} to {hi:g}"
                 self.new[key].grid(row=r, column=2, sticky="w", padx=8)
-                tk.Label(grid, text=f"{lo:g} to {hi:g}", bg=PANEL, fg=DIM, font=("Segoe UI", 8)).grid(
+                tk.Label(grid, text=range_text, bg=PANEL, fg=DIM, font=("Segoe UI", 8)).grid(
                     row=r, column=3, sticky="w", padx=8)
                 if key.startswith("CAL"):
                     cell_no = int(key[3])
@@ -1027,18 +1311,28 @@ class SettingsDialog(tk.Toplevel):
     # -- apply
     def apply(self):
         app, errors, changes = self.app, [], {}
-        for key, (name, (lo, hi), dec) in EDIT_ROWS.items():
-            txt = self.new[key].get().strip()
-            if not txt:
-                continue
-            try:
-                v = float(txt)
-            except ValueError:
-                errors.append(f"{name}: '{txt}' is not a number")
-                continue
-            if not lo <= v <= hi:
-                errors.append(f"{name}: {v:g} is outside the allowed range {lo:g} to {hi:g}")
-                continue
+        for key, (name, (lo, hi), dec, choices) in EDIT_ROWS.items():
+            if choices:
+                sel = self.new[key].get()
+                if not sel:
+                    continue
+                cmap = {label: val for val, label in choices}
+                v = cmap.get(sel)
+                if v is None:
+                    errors.append(f"{name}: unrecognised selection '{sel}'")
+                    continue
+            else:
+                txt = self.new[key].get().strip()
+                if not txt:
+                    continue
+                try:
+                    v = float(txt)
+                except ValueError:
+                    errors.append(f"{name}: '{txt}' is not a number")
+                    continue
+                if not lo <= v <= hi:
+                    errors.append(f"{name}: {v:g} is outside the allowed range {lo:g} to {hi:g}")
+                    continue
             cur = app.settings.get(key)
             if cur is not None and abs(v - cur) < 0.5 * 10 ** -dec:
                 continue                                    # unchanged
@@ -1075,6 +1369,20 @@ class SettingsDialog(tk.Toplevel):
             warns.append("Changing the shunt coefficient/zero offset changes current, SOC and the charge limits calculated from it.")
         if any(k.startswith("CAL") for k in changes):
             warns.append("Check the displayed cell voltages against a meter afterwards.")
+        if "CAPA" in changes:
+            warns.append("Changing the pack capacity changes how SOC/SOH and the charge/discharge current limits "
+                          "sent to the GX device are calculated.")
+        if "CHEM" in changes:
+            warns.append("Changing the chemistry changes the BMS's internal SOC/SOH model - make sure it matches "
+                          "your actual cells.")
+        if "MODE" in changes:
+            warns.append("Changing MODE changes whether the MAIN relay (CHARGE Relay) reacts to over-voltage - "
+                          "check the OUTPUTS panel afterwards.")
+        if "CANS" in changes:
+            warns.append("Changing CANS changes the live CAN bus speed. Your Victron GX device or Wakespeed "
+                          "regulator must be set to the same speed, or communication with them will stop.")
+        if any(k in changes for k in ("CHAC", "DCHC", "STRN", "MAXC", "MAXD")):
+            warns.append("This changes the maximum charge/discharge current the BMS reports to the GX device.")
 
         lines = [f"{EDIT_ROWS[k][0]}:  {fmt_setting(k, app.settings.get(k))}  ->  {v:.{d}f}" for k, (v, d) in changes.items()]
         text = "Write these changes to the BMS?\n\n" + "\n".join(lines)
@@ -1111,7 +1419,10 @@ class SettingsDialog(tk.Toplevel):
             name = EDIT_ROWS[key][0]
             if st == "ok":
                 lines.append(f"OK        {name}: now {fmt_setting(key, detail)} (verified by reading back)")
-                self.new[key].delete(0, "end")
+                if EDIT_ROWS[key][3]:
+                    self.new[key].set("")
+                else:
+                    self.new[key].delete(0, "end")
             elif st == "mismatch":
                 lines.append(f"MISMATCH  {name}: wrote {v:g} but the BMS reports {fmt_setting(key, detail)}")
             elif st == "skipped":
