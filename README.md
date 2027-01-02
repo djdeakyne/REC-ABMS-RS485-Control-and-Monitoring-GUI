@@ -4,4 +4,5 @@ This is a Claude created Gui that replaces the REC BMS Control Windows Software.
 
 This is the Monitor screen:
 
-<img width="1600" height="735" alt="image" src="https://github.com/user-attachments/assets/c6275f43-77c5-4c4f-972c-2d97af396a56" />
+<img width="1597" height="819" alt="Main Screen" src="https://github.com/user-attachments/assets/5c4b0816-07c2-4d26-8a09-7831b6924104" />
+
